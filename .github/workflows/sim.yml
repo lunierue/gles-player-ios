@@ -1,0 +1,86 @@
+name: sim
+on:
+  workflow_dispatch:
+    inputs:
+      keys:
+        description: key script name
+        default: gameplay
+      runners:
+        description: JSON list of runner labels
+        default: '["macos-15"]'
+
+permissions:
+  contents: read
+
+jobs:
+  sim:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runners) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: data
+
+      - name: unpack
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          set -eo pipefail
+          OPENSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"
+          [ -x "$OPENSSL" ] || OPENSSL=openssl
+          printf '%s' "$SRC_KEY" > "$RUNNER_TEMP/k"
+          mkdir -p w g
+          for b in deps src; do
+            cat blobs/$b.tar.xz.enc* \
+              | "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" \
+              | tar -xJ -C w
+          done
+          cat data/blobs/game.tar.enc* \
+            | "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" \
+            | tar -x -C g
+          rm -rf data
+          echo "unpacked"
+
+      - name: test
+        env:
+          SIM_KEYS: ${{ inputs.keys }}
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/o"
+          bash w/tools/ios/sim/ci_sim.sh "$GITHUB_WORKSPACE/w" "$GITHUB_WORKSPACE/g" "$RUNNER_TEMP/o" \
+            > "$RUNNER_TEMP/o/sim.log" 2>&1
+          echo $? > "$RUNNER_TEMP/o/rc"
+          echo "exit $(cat "$RUNNER_TEMP/o/rc")"
+
+      - name: seal
+        if: always()
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          set -eo pipefail
+          OPENSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"
+          [ -x "$OPENSSL" ] || OPENSSL=openssl
+          cd "$RUNNER_TEMP"
+          mkdir -p o
+          [ -f k ] || printf '%s' "$SRC_KEY" > k
+          COPYFILE_DISABLE=1 tar -cJf o.tar.xz o
+          "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" \
+            -in o.tar.xz -out "$GITHUB_WORKSPACE/sim.enc"
+          rm -f k
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sim-${{ matrix.runner }}
+          path: sim.enc
+          retention-days: 7
+
+      - name: result
+        run: test "$(cat "$RUNNER_TEMP/o/rc")" = "0"

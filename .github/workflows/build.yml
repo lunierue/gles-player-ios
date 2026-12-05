@@ -1,0 +1,75 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: unpack
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          set -eo pipefail
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          printf '%s' "$SRC_KEY" > "$RUNNER_TEMP/k"
+          mkdir -p w
+          for b in deps src; do
+            cat blobs/$b.tar.xz.enc* \
+              | "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" \
+              | tar -xJ -C w
+          done
+          echo "unpacked"
+
+      - name: compile
+        run: |
+          set +e
+          # Report every failing file per run, not just the first target's.
+          defaults write com.apple.dt.Xcode IDEBuildingContinueBuildingAfterErrors -bool YES
+          cd w
+          {
+            xcodebuild -version
+            cmake --version
+            cmake -S tools/ios -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            && xcodebuild -project build/player.xcodeproj -target player -configuration Release \
+                 -sdk iphoneos CODE_SIGNING_ALLOWED=NO -jobs 4 build
+          } > "$RUNNER_TEMP/build.log" 2>&1
+          echo $? > "$RUNNER_TEMP/rc"
+          echo "exit $(cat "$RUNNER_TEMP/rc")"
+
+      - name: seal
+        if: always()
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          set -eo pipefail
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          cd "$RUNNER_TEMP"
+          mkdir -p o
+          cp build.log rc o/ 2>/dev/null || true
+          app="$(find "$GITHUB_WORKSPACE/w/build" -name '*.app' -path '*iphoneos*' -maxdepth 4 2>/dev/null | head -1)"
+          if [ -n "$app" ]; then ditto -c -k --keepParent "$app" o/app.zip; fi
+          dsym="$(find "$GITHUB_WORKSPACE/w/build" -name '*.app.dSYM' -path '*iphoneos*' -maxdepth 4 2>/dev/null | head -1)"
+          if [ -n "$dsym" ]; then ditto -c -k --keepParent "$dsym" o/dsym.zip; fi
+          tar -cJf o.tar.xz o
+          "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" \
+            -in o.tar.xz -out "$GITHUB_WORKSPACE/out.enc"
+          rm -f k
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out.enc
+          retention-days: 7
+
+      - name: result
+        run: test "$(cat "$RUNNER_TEMP/rc")" = "0"
